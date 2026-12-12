@@ -1,0 +1,8 @@
+.env
+*.mp4
+*.wav
+sph-downloads/
+截图/
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,81 @@
+---
+name: 视频号下载与归档
+description: 用户发来微信视频号分享链接（weixin.qq.com/sph/…），需要下载备份成 MP4、生成带逐字稿/AI总结/截图的笔记，并同步到 IMA 知识库时使用。v2 完整链路版。
+---
+
+用户发来微信视频号分享链接（如 `https://weixin.qq.com/sph/…`）时，按本流程处理并交付。
+
+v2 相比 v1 新增：完整笔记（转写 + AI 总结 + 关键帧截图）、指定存储目录、自动同步 IMA 知识库。
+
+## 原理
+
+一条命令跑完整链路：
+1. 官方 `get_feed_info` 拿元数据；无直链时回退 BugPk 公开解析拿视频直链（无需 Cookie）。
+2. 下载 MP4 到指定文件夹（默认 `~/wps云盘/视频号下载/<sph_id>_<标题>/`）。
+3. SiliconFlow SenseVoiceSmall 转写逐字稿 → GLM-4-9B 生成摘要/PREP/分段。
+4. ffmpeg 采样关键帧截图（cards 卡片视频密采样 / talk 口播疏采样）。
+5. 生成完整 Markdown 笔记 → 创建 IMA 笔记 → 追加截图 → 加入「视频号收藏」知识库。
+
+## 凭证（不写入脚本/产物，读环境变量或本地文件）
+
+| 用途 | 环境变量 | 回退文件 |
+|---|---|---|
+| 转写+总结 | `SILICONFLOW_API_KEY` | `~/.workbuddy/skills/video-fetch-yjf/config/.secrets` 或 `~/.config/siliconflow/api_key` |
+| IMA 同步 | `IMA_CLIENT_ID` / `IMA_API_KEY` | `~/.config/ima/client_id` / `~/.config/ima/api_key` |
+
+无 SiliconFlow Key：降级为元数据笔记（不转写/总结）。无 IMA 凭证：跳过同步，本地产物照常生成。
+
+## 用法
+
+```bash
+# 完整链路（默认存 ~/wps云盘/视频号下载，cards 截图，同步 IMA）
+python3 scripts/sph_download.py "https://weixin.qq.com/sph/xxxx"
+
+# 指定输出目录
+python3 scripts/sph_download.py "SHARE_URL" --out-dir "/path/to/视频"
+
+# 口播类长视频用疏采样截图
+python3 scripts/sph_download.py "SHARE_URL" --shots talk
+
+# 只下载不同步
+python3 scripts/sph_download.py "SHARE_URL" --no-sync
+
+# v1 行为：只下载不生成笔记
+python3 scripts/sph_download.py "SHARE_URL" --no-note
+
+# 换 IMA 知识库
+python3 scripts/sph_download.py "SHARE_URL" --ima-kb-id "ima_kb_xxxx"
+```
+
+## 参数
+
+| 参数 | 说明 |
+|---|---|
+| `--out-dir` | 输出目录，默认 `~/wps云盘/视频号下载`，可用 `SPH_OUT_DIR` 环境变量设默认 |
+| `--shots` | `cards`（默认，每4秒）/ `talk`（每20秒）/ `off`（不截图） |
+| `--no-note` | 只下载，不生成笔记 |
+| `--no-sync` | 不同步 IMA |
+| `--ima-kb-id` | IMA 知识库 ID，默认 `ima_kb_OPRExUJV`（视频号收藏） |
+
+## 依赖
+
+- Python 3.9+、ffmpeg（或 `pip install imageio-ffmpeg`）；无 ffprobe 时自动回退用 ffmpeg 探测。
+- 完整笔记需要 `pip install openai`（走 SiliconFlow OpenAI 兼容端点）。
+- IMA 截图追加依赖本机装有 `ima-skill`（`~/.workbuddy/skills/ima-skill`），缺失时跳过截图同步，不影响文字笔记。
+
+## 产物
+
+输出目录下按 `<sph_id>_<标题>/` 建子目录，含：
+- `原视频.mp4`
+- `笔记.md`（元数据 + 摘要 + PREP + 分段 + 截图 + 逐字稿）
+- `元数据.json`（不含签名直链/token）
+- `截图/frame_*.jpg`
+
+标准输出为 JSON（含 `output_mp4`、`note_path`、`ima_sync` 等）。
+
+## 原则
+
+- 默认无需 Cookie；公开解析失败时如实说明，不要索要 Cookie。
+- 不把 Cookie/token/签名直链写进脚本、文档、日志或产物。
+- 不编造下载/同步结果；失败项在 JSON 里标明。
+- 一次多个链接逐个处理，单个失败继续下一个，最后汇总。
