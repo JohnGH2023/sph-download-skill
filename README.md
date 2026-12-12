@@ -9,7 +9,7 @@
 - **下载**：官方接口 + BugPk 公开解析双路回退，默认无需微信 Cookie / 登录 / 抓包。
 - **完整笔记**：SenseVoiceSmall 语音转写 → GLM-4-9B 摘要/PREP/分段 → ffmpeg 关键帧截图 → Markdown 笔记。
 - **指定目录**：默认存 `~/wps云盘/视频号下载/`，`--out-dir` 可覆盖。
-- **IMA 同步**：自动创建 IMA 笔记、追加截图、加入「视频号收藏」知识库。
+- **IMA 同步**：自动创建 IMA 笔记，关键帧图片**内联显示在对应「帧 N」位置**（不是堆在文末），再加入「视频号收藏」知识库。
 - **优雅降级**：无 API Key 只出元数据笔记；无 IMA 凭证跳过同步；无 ffprobe 用 ffmpeg 替代。凭证不写进代码或产物。
 
 ## 快速开始
@@ -67,7 +67,7 @@ sph-download-skill/
 - Python 3.9+
 - ffmpeg（含 ffprobe 更好；无 ffprobe 自动回退 ffmpeg）
 - `pip install openai`（完整笔记需要）
-- IMA 截图同步需要本机装有 ima-skill（缺失仅跳过截图，文字笔记不受影响）
+- IMA 图片内联为脚本内置实现（data URL + 分批写入 + 限流重试），无需 ima-skill
 
 ## 隐私与安全
 

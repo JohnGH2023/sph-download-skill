@@ -20,7 +20,7 @@ v2 相比 v1 新增：完整笔记（转写 + AI 总结 + 关键帧截图）、�
 2. 下载 MP4 到指定文件夹（默认 `~/wps云盘/视频号下载/<sph_id>_<标题>/`）。
 3. SiliconFlow SenseVoiceSmall 转写逐字稿 → GLM-4-9B 生成摘要/PREP/分段。
 4. ffmpeg 采样关键帧截图（cards 卡片视频密采样 / talk 口播疏采样）。
-5. 生成完整 Markdown 笔记 → 创建 IMA 笔记 → 追加截图 → 加入「视频号收藏」知识库。
+5. 生成完整 Markdown 笔记（图片独立成段，内联在「帧 N」说明之后）→ 创建 IMA 笔记 → 按 markdown 顺序分批写入正文与图片 → 加入「视频号收藏」知识库。
 
 ## 凭证（不写入脚本/产物，读环境变量或本地文件）
 
@@ -67,7 +67,7 @@ python3 scripts/sph_download.py "SHARE_URL" --ima-kb-id "ima_kb_xxxx"
 
 - Python 3.9+、ffmpeg（或 `pip install imageio-ffmpeg`）；无 ffprobe 时自动回退用 ffmpeg 探测。
 - 完整笔记需要 `pip install openai`（走 SiliconFlow OpenAI 兼容端点）。
-- IMA 截图追加依赖本机装有 `ima-skill`（`~/.workbuddy/skills/ima-skill`），缺失时跳过截图同步，不影响文字笔记。
+- IMA 图片内联为脚本内置实现（本地图转 data URL 后按 markdown 顺序分批写入），**不依赖 `ima-skill`**；每批最多 5 张图，内置频率限制重试与纯文本降级。
 
 ## 产物
 

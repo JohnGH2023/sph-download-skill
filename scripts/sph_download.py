@@ -23,12 +23,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -413,7 +415,10 @@ def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List
         add()
         for i, sp in enumerate(shots, 1):
             t = (i - 1) * (4 if "card" in str(sp.parent).lower() else 20)
-            add(f"> 帧 {i}（约 {t}s）：![]({shots_dir_name}/{sp.name})")
+            # 图片必须独立成段: IMA 的 Markdown 解析不支持行内 ![](), 会被静默丢弃
+            add(f"> 帧 {i}（约 {t}s）：")
+            add()
+            add(f"![]({shots_dir_name}/{sp.name})")
             add()
     if transcript:
         add("---")
@@ -459,14 +464,23 @@ def ima_api_call(api_path: str, body: dict, cid: str, key: str) -> dict:
 
 
 def sync_to_ima(note_md: str, title: str, kb_id: str, shots: List[Path]) -> dict:
-    """创建 IMA 笔记 -> 追加截图 -> 加入知识库. 返回 note_id / media_id."""
+    """创建 IMA 笔记 -> 按顺序内联图片写入正文 -> 加入知识库.
+
+    IMA 的 Markdown 解析器会按文本顺序把 ![](图片) 转成 cloud_image 节点,
+    因此把「完整笔记(含图片引用)」交给 note-images.cjs 分批 append, 图片就会
+    内联显示在「帧 N（约 Xs）：」之后; 若只把图片列表追加到末尾, 正文只剩
+    [图片] 占位, 图全堆在文末 —— 这是旧版的问题。
+    """
     cid, key = get_ima_credentials()
     if not cid or not key:
         raise DownloadError("IMA 凭证缺失 (IMA_CLIENT_ID / IMA_API_KEY 或 ~/.config/ima/)")
-    # 1. 创建笔记 (纯文本正文, 图片单独追加)
-    text_only = re.sub(r"!\[[^\]]*\]\([^)]*\)", "[图片]", note_md)  # 去掉本地图片引用
+
+    # 1. 建笔记: 只写标题行作种子, 正文随后按序追加(避免标题重复)
+    lines = note_md.splitlines(keepends=True)
+    seed = (lines[0].strip() or "# 视频号笔记") if lines else "# 视频号笔记"
+    body = "".join(lines[1:])
     r = ima_api_call("openapi/note/v1/import_doc",
-                     {"content_format": 1, "content": text_only}, cid, key)
+                     {"content_format": 1, "content": seed}, cid, key)
     if r.get("code") != 0:
         raise DownloadError(f"IMA import_doc failed: {r.get('msg')}")
     note_id = (r.get("data") or {}).get("note_id", "")
@@ -474,37 +488,75 @@ def sync_to_ima(note_md: str, title: str, kb_id: str, shots: List[Path]) -> dict
         raise DownloadError("IMA import_doc 未返回 note_id")
     log(f"IMA 笔记已创建: {note_id}")
 
-    # 2. 追加截图 (走 ima-skill 的 note-images.cjs, 若可用)
-    #    note-images 的 --file 需要 markdown 文本(内含 ![]() 图片引用), 不是图片路径本身.
-    images_ok = 0
-    cjs = IMA_SKILL_DIR / "notes" / "scripts" / "note-images.cjs"
-    if shots and cjs.is_file():
-        import tempfile
-        img_md = "\n".join(f"![]({sp.resolve()})" for sp in shots)
-        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as tf:
-            tf.write(img_md)
-            tmp_md = tf.name
-        try:
-            proc = subprocess.run(
-                ["node", str(cjs), "--note-id", note_id, "--file", tmp_md],
-                capture_output=True, text=True, timeout=180,
-            )
-            if proc.returncode == 0:
-                out = proc.stdout or ""
-                images_ok = out.count("image ok") + out.count(" ok")
-                images_ok = min(images_ok, len(shots))
-                log(f"截图追加完成: {out.strip()[:200]}")
-            else:
-                log(f"截图追加失败: {(proc.stderr or proc.stdout or '')[:200]}")
-        except Exception as e:
-            log(f"截图追加异常: {e}")
-        finally:
-            try:
-                os.unlink(tmp_md)
-            except Exception:
-                pass
+    # 2. 按 markdown 顺序切片段, 图片就地转 data URL; 再按「每批最多 5 张图」
+    #    聚合成少量批次 —— 逐图追加会触发 IMA append_doc 频率限制.
+    path_map = {sp.name: str(sp.resolve()) for sp in shots}
+    segs: List[tuple] = []
+    last, n_img = 0, 0
+    for m in re.finditer(r"!\[([^\]]*)\]\(([^)]+)\)", body):
+        if m.start() > last:
+            segs.append((False, body[last:m.start()]))
+        src = m.group(2).strip()
+        p = Path(path_map.get(Path(src).name, src))
+        if p.is_file():
+            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+            segs.append((True, f"![{m.group(1)}](data:image/jpeg;base64,{b64})"))
+            n_img += 1
+        else:
+            segs.append((False, m.group(0)))
+        last = m.end()
+    if last < len(body):
+        segs.append((False, body[last:]))
 
-    # 3. 加入知识库 (media_type=11 笔记)
+    batches: List[str] = []
+    cur, cnt = "", 0
+    for is_img, t in segs:
+        cur += t
+        if is_img:
+            cnt += 1
+            if cnt >= 5:
+                batches.append(cur)
+                cur, cnt = "", 0
+    if cur.strip():
+        batches.append(cur)
+
+    # 3. 逐批追加: 一批里文字与图片交错, IMA 按 markdown 顺序生成
+    #    文字节点 + cloud_image 图片节点, 图片因此内联在「帧 N」之后.
+    images_ok, ok_batches, failed = 0, 0, 0
+    for bi, batch in enumerate(batches, 1):
+        ok = False
+        for attempt in range(5):
+            rr = ima_api_call("openapi/note/v1/append_doc",
+                              {"note_id": note_id, "content_format": 1, "content": batch},
+                              cid, key)
+            if rr.get("code") == 0:
+                images_ok += batch.count("data:image/jpeg;base64,")
+                ok_batches += 1
+                ok = True
+                break
+            msg = str(rr.get("msg", ""))
+            if "频率" in msg or "超限" in msg or "rate" in msg.lower():
+                wait = 3 * (attempt + 1)
+                log(f"IMA 限流, {wait}s 后重试 (批 {bi}/{len(batches)})")
+                time.sleep(wait)
+                continue
+            log(f"追加失败 (批 {bi}/{len(batches)}): {msg}")
+            break
+        if not ok:
+            failed += 1
+        time.sleep(0.5)
+    log(f"正文写入完成: {len(batches)} 批, 内联图片 {images_ok}/{n_img}"
+        + (f", 失败 {failed} 批" if failed else ""))
+
+    if ok_batches == 0 and body.strip():
+        # 极端降级: 全部批次失败时补纯文本正文, 保证文字不丢
+        fallback = re.sub(r"!\[[^\]]*\]\([^)]*\)", "[图片]", body)
+        fr = ima_api_call("openapi/note/v1/append_doc",
+                          {"note_id": note_id, "content_format": 1, "content": fallback}, cid, key)
+        if fr.get("code") != 0:
+            log(f"降级追加失败: {fr.get('msg')}")
+
+    # 4. 加入知识库 (media_type=11 笔记)
     r2 = ima_api_call("openapi/wiki/v1/add_knowledge",
                       {"media_type": 11, "title": title[:80],
                        "knowledge_base_id": kb_id,
@@ -512,7 +564,7 @@ def sync_to_ima(note_md: str, title: str, kb_id: str, shots: List[Path]) -> dict
     if r2.get("code") != 0:
         raise DownloadError(f"IMA add_knowledge failed: {r2.get('msg')}")
     media_id = (r2.get("data") or {}).get("media_id", "")
-    log(f"已加入知识库 {kb_id}: media_id={media_id}, 截图 {images_ok}/{len(shots)}")
+    log(f"已加入知识库 {kb_id}: media_id={media_id}, 内联图片 {images_ok}/{len(shots)}")
     return {"note_id": note_id, "media_id": media_id, "images_synced": images_ok}
 
 
