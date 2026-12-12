@@ -112,10 +112,19 @@ def _http_json(url: str, *, data: bytes = None, headers: dict, timeout: int = 40
 
 # --------------------------------------------------------------------------- 下载核心
 def extract_sph_id(url: str) -> str:
+    """生成稳定的本地标识: 视频号用 sph id, 抖音用短链 code, 其它用 URL 短 hash."""
+    import hashlib
     m = re.search(r"/sph/([A-Za-z0-9_-]+)", url)
-    if not m:
-        raise DownloadError(f"not a weixin.qq.com/sph/ share URL: {url}")
-    return m.group(1)
+    if m:
+        return m.group(1)
+    m = re.search(r"(?:v\.douyin\.com|douyin\.com)/([A-Za-z0-9_-]+)", url)
+    if m:
+        return "dy_" + m.group(1)
+    return "vid_" + hashlib.md5(url.encode()).hexdigest()[:10]
+
+
+def is_douyin(url: str) -> bool:
+    return "douyin.com" in url.lower()
 
 
 def sanitize_filename(name: str, fallback: str, max_len: int = 60) -> str:
@@ -167,20 +176,24 @@ def bugpk_parse(share_url: str) -> dict:
     url = data.get("url")
     if not url:
         raise DownloadError("BugPk parser returned no video URL")
-    preferred, codec, size = url, "unknown", data.get("size")
+    # 主链优先(实测更稳), 备用链作为回退候选
+    candidates = [{"url": url, "codec": "unknown", "size": data.get("size")}]
     for item in (data.get("video_backup") or []):
-        if (item.get("codec") or "").lower() == "h264" and item.get("url"):
-            preferred, codec = item["url"], "h264"
-            size = item.get("size") or size
-            break
+        if item.get("url"):
+            candidates.append({"url": item["url"],
+                               "codec": (item.get("codec") or "unknown").lower(),
+                               "size": item.get("size")})
+    preferred = candidates[0]
     return {"title": data.get("title") or data.get("desc") or "",
             "author": ((data.get("author") or {}).get("name") if isinstance(data.get("author"), dict) else "") or "",
-            "url": preferred, "codec": codec, "size": size, "source": "bugpk"}
+            "url": preferred["url"], "codec": preferred["codec"], "size": preferred["size"],
+            "candidates": candidates, "source": "bugpk"}
 
 
 def download_file(url: str, dest: Path, expected_size: Optional[int] = None) -> int:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Referer": REFERER, "Accept": "*/*"})
+    referer = "https://www.douyin.com/" if "douyinvod.com" in url or "douyin.com" in url else REFERER
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Referer": referer, "Accept": "*/*"})
     with urllib.request.urlopen(req, timeout=240) as resp:
         ctype = resp.headers.get("Content-Type", "")
         if "text/html" in ctype.lower():
@@ -352,9 +365,19 @@ def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List
         lines.append(x)
     paras = [p.strip() for p in re.split(r"(?<=[。！？])", transcript) if p.strip()]
 
-    add(f"# {meta.get('title', '视频号笔记')[:60]}")
+    full_title = (meta.get("title") or "视频号笔记").strip()
+    short_title = full_title[:60]
+    if len(full_title) > 60:
+        # 在 60 字内找最后一个句读断开, 避免在词中间截断
+        cut = max(short_title.rfind(c) for c in "。！？!?；;，,")
+        if cut >= 20:
+            short_title = short_title[:cut + 1]
+        else:
+            short_title = short_title.rstrip("，,。！？!? ；;") + "…"
+    add(f"# {short_title}")
     add()
-    add(f"> **来源**：微信视频号 · 作者 {meta.get('author','')} · 时长 {meta.get('duration','')}")
+    platform = "抖音" if meta.get("is_douyin") else "微信视频号"
+    add(f"> **来源**：{platform} · 作者 {meta.get('author','')} · 时长 {meta.get('duration','')}")
     add("> **处理**：sph-download-skill v2 · 下载(BugPk) → 转写(SenseVoiceSmall) → 总结(GLM-4-9B) → 关键帧截图")
     add(f"> **日期**：{today}")
     add()
@@ -485,8 +508,8 @@ def sync_to_ima(note_md: str, title: str, kb_id: str, shots: List[Path]) -> dict
 
 # --------------------------------------------------------------------------- 主流程
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="视频号下载 + 完整笔记 + IMA 同步 (v2)")
-    parser.add_argument("url", help="https://weixin.qq.com/sph/... 分享链接")
+    parser = argparse.ArgumentParser(description="视频号/抖音下载 + 完整笔记 + IMA 同步 (v2)")
+    parser.add_argument("url", help="视频号 https://weixin.qq.com/sph/... 或抖音 https://v.douyin.com/... 分享链接")
     parser.add_argument("--out-dir", default=os.environ.get("SPH_OUT_DIR", str(DEFAULT_OUT_DIR)),
                         help="视频/笔记输出目录 (默认 ~/wps云盘/视频号下载)")
     parser.add_argument("--no-note", action="store_true", help="只下载, 不生成笔记 (v1 行为)")
@@ -499,22 +522,29 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     share_url = args.url.strip()
     sph_id = extract_sph_id(share_url)
+    douyin = is_douyin(share_url)
     out_dir = Path(args.out_dir).expanduser()
 
     # 1) 拿直链
-    try:
-        payload = official_feed(sph_id)
-        official_meta = metadata_from_official(payload)
-    except Exception as exc:
-        log(f"official metadata unavailable: {exc}")
-        payload, official_meta = None, {}
+    payload, official_meta = None, {}
+    if not douyin:
+        # 视频号: 先试官方接口, 无直链再回退 BugPk
+        try:
+            payload = official_feed(sph_id)
+            official_meta = metadata_from_official(payload)
+        except Exception as exc:
+            log(f"official metadata unavailable: {exc}")
+            payload, official_meta = None, {}
+    else:
+        log("检测到抖音链接, 直接用 BugPk 公开解析")
     chosen = None
     if payload:
         urls = video_urls_from_official(payload)
         if urls:
             chosen = dict(urls[0], title=official_meta.get("title", ""), author=official_meta.get("author", ""), size=None)
     if not chosen:
-        log("official feed 无可播直链, 回退 BugPk 公开解析")
+        if not douyin:
+            log("official feed 无可播直链, 回退 BugPk 公开解析")
         chosen = bugpk_parse(share_url)
         chosen.setdefault("title", official_meta.get("title", ""))
         chosen.setdefault("author", official_meta.get("author", ""))
@@ -527,11 +557,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     work.mkdir(parents=True, exist_ok=True)
     mp4 = work / "原视频.mp4"
     log(f"下载视频 -> {mp4}")
-    nbytes = download_file(chosen["url"], mp4)
+    # 下载: 遍历候选直链, 失败则换链; 抖音链可能时效失效, 整体重解析重试一次
+    candidates = chosen.get("candidates") or [{"url": chosen["url"]}]
+    nbytes = 0
+    for attempt in range(2):
+        for cand in candidates:
+            try:
+                nbytes = download_file(cand["url"], mp4)
+                if nbytes:
+                    break
+            except Exception as exc:
+                log(f"直链下载失败({cand.get('codec','?')}, 尝试{attempt+1}): {str(exc)[:100]}")
+        if nbytes:
+            break
+        if douyin and attempt == 0:
+            log("重新解析抖音短链, 换新直链重试...")
+            try:
+                fresh = bugpk_parse(share_url)
+                candidates = fresh.get("candidates") or [{"url": fresh["url"]}]
+                chosen.update(fresh)
+            except Exception as exc:
+                log(f"重新解析失败: {str(exc)[:100]}")
+    if not nbytes:
+        raise DownloadError("所有直链均下载失败")
     probe = probe_video(mp4)
 
     meta = {"share_url": share_url, "sph_id": sph_id, "title": title, "author": author,
-            "source": chosen.get("source"), "output_mp4": str(mp4.resolve()),
+            "is_douyin": douyin, "source": chosen.get("source"), "output_mp4": str(mp4.resolve()),
             "size_bytes": probe["size_bytes"], "duration_sec": probe["duration_sec"],
             "duration": format_duration(probe["duration_sec"]),
             "video_codec": probe["video_codec"], "audio_codec": probe["audio_codec"],
