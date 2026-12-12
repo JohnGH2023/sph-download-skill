@@ -39,6 +39,7 @@ from typing import Dict, List, Optional
 
 OFFICIAL_FEED_API = "https://channels.weixin.qq.com/finder-preview/api/feed/get_feed_info"
 BUGPK_API = "https://api.bugpk.com/api/short_videos"
+AIYS_API = "https://api.aiys.net/api/wxsph"
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -47,7 +48,7 @@ REFERER = "https://channels.weixin.qq.com/"
 DEFAULT_OUT_DIR = Path.home() / "wps云盘" / "视频号下载"
 DEFAULT_IMA_KB_ID = "ima_kb_OPRExUJV"  # 视频号收藏
 SF_BASE_URL = "https://api.siliconflow.cn/v1"
-ASR_MODEL = "FunAudioLLM/SenseVoiceSmall"
+ASR_MODEL = "XingChenAGI/XingChenASR-V3.2"  # 免费且支持 verbose_json 逐句时间戳
 LLM_MODEL = "THUDM/GLM-4-9B-0414"
 IMA_SKILL_DIR = Path.home() / ".workbuddy" / "skills" / "ima-skill"
 
@@ -167,6 +168,27 @@ def metadata_from_official(payload: dict) -> dict:
             "has_video_url": bool(video_urls_from_official(payload))}
 
 
+def _choice_from_payload(payload: dict, source: str) -> dict:
+    """把公开解析接口的 data 统一成内部结构 (url + candidates)."""
+    data = payload.get("data") or {}
+    url = data.get("url")
+    if not url:
+        raise DownloadError(f"{source} parser returned no video URL")
+    # 主链优先(实测更稳), 备用链作为回退候选
+    candidates = [{"url": url, "codec": (data.get("codec") or "unknown").lower(),
+                   "size": data.get("size")}]
+    for item in (data.get("video_backup") or []):
+        if item.get("url"):
+            candidates.append({"url": item["url"],
+                               "codec": (item.get("codec") or "unknown").lower(),
+                               "size": item.get("size")})
+    author = data.get("author")
+    return {"title": data.get("title") or data.get("desc") or "",
+            "author": (author.get("name") if isinstance(author, dict) else "") or "",
+            "url": candidates[0]["url"], "codec": candidates[0]["codec"],
+            "size": candidates[0]["size"], "candidates": candidates, "source": source}
+
+
 def bugpk_parse(share_url: str) -> dict:
     api = f"{BUGPK_API}?url={urllib.parse.quote(share_url, safe='')}"
     status, payload = _http_json(api, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}, timeout=60)
@@ -174,22 +196,34 @@ def bugpk_parse(share_url: str) -> dict:
         raise DownloadError(f"BugPk parser failed: HTTP {status}")
     if payload.get("code") not in (200, "200", 0, "0"):
         raise DownloadError(f"BugPk parser rejected: {payload.get('msg') or payload}")
-    data = payload.get("data") or {}
-    url = data.get("url")
-    if not url:
-        raise DownloadError("BugPk parser returned no video URL")
-    # 主链优先(实测更稳), 备用链作为回退候选
-    candidates = [{"url": url, "codec": "unknown", "size": data.get("size")}]
-    for item in (data.get("video_backup") or []):
-        if item.get("url"):
-            candidates.append({"url": item["url"],
-                               "codec": (item.get("codec") or "unknown").lower(),
-                               "size": item.get("size")})
-    preferred = candidates[0]
-    return {"title": data.get("title") or data.get("desc") or "",
-            "author": ((data.get("author") or {}).get("name") if isinstance(data.get("author"), dict) else "") or "",
-            "url": preferred["url"], "codec": preferred["codec"], "size": preferred["size"],
-            "candidates": candidates, "source": "bugpk"}
+    return _choice_from_payload(payload, "bugpk")
+
+
+def aiys_parse(share_url: str) -> dict:
+    """备用解析源: BugPk 对部分视频号返回 503(兜底全挂) 时接管."""
+    api = f"{AIYS_API}?url={urllib.parse.quote(share_url, safe='')}"
+    status, payload = _http_json(api, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}, timeout=60)
+    if status >= 400 or not isinstance(payload, dict):
+        raise DownloadError(f"aiys parser failed: HTTP {status}")
+    if payload.get("code") not in (200, "200", 0, "0"):
+        raise DownloadError(f"aiys parser rejected: {payload.get('msg') or payload}")
+    return _choice_from_payload(payload, "aiys")
+
+
+def public_parse(share_url: str) -> dict:
+    """多源解析: 主源失败自动换备用源, 避免单点故障."""
+    errors = []
+    for fn in (bugpk_parse, aiys_parse):
+        try:
+            res = fn(share_url)
+            if errors:
+                log(f"已用备用源解析成功: {res.get('source')}")
+            return res
+        except Exception as exc:
+            msg = str(exc)[:120]
+            log(f"{fn.__name__} 失败: {msg}")
+            errors.append(msg)
+    raise DownloadError("所有解析源均失败 -> " + " | ".join(errors))
 
 
 def download_file(url: str, dest: Path, expected_size: Optional[int] = None) -> int:
@@ -345,21 +379,116 @@ def summarize_text(text: str, key: str) -> Dict[str, str]:
 
 
 # --------------------------------------------------------------------------- 关键帧截图
-def extract_keyframes(video: Path, shots_dir: Path, mode: str = "cards") -> List[Path]:
-    """采样视频帧: cards=每4秒(短视频卡片式), talk=每20秒(长视频口播式)."""
+def shot_interval_for(mode: str, duration: float = 0, max_shots: int = 40) -> float:
+    """按时长自适应采样间隔: 长视频自动拉疏, 保证总帧数不超过 max_shots.
+
+    固定间隔在长视频上会失控 —— 16 分钟 x 4 秒 = 240 帧, 内嵌 base64 后笔记
+    十几 MB, IMA 同步直接 500. 所以用「基础间隔」和「按时长均分」取较大值.
+    """
+    base = 4 if mode == "cards" else 20
+    if duration and max_shots > 0:
+        return max(base, duration / max_shots)
+    return base
+
+
+def extract_keyframes(video: Path, shots_dir: Path, mode: str = "cards",
+                      duration: float = 0, max_shots: int = 40) -> List[Path]:
+    """采样视频帧: cards=密采样(短视频卡片式), talk=疏采样(长视频口播式)."""
     shots_dir.mkdir(parents=True, exist_ok=True)
-    interval = 4 if mode == "cards" else 20
+    interval = shot_interval_for(mode, duration, max_shots)
     # 过滤掉纯口播/低信息帧由调用方决定; 这里统一采样编号
     pat = str(shots_dir / "frame_%03d.jpg")
     subprocess.run([ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-i", str(video),
-                    "-vf", f"fps=1/{interval}", "-q:v", "3", pat, "-y"],
+                    "-vf", f"fps=1/{interval:.3f}", "-q:v", "3", pat, "-y"],
                    check=False, capture_output=True, text=True)
     return sorted(shots_dir.glob("frame_*.jpg"))
 
 
 # --------------------------------------------------------------------------- 笔记生成
+def _fmt_ts(sec: float) -> str:
+    m, s = divmod(int(round(max(0.0, sec))), 60)
+    return f"{m:02d}:{s:02d}"
+
+
+def group_shots_by_segment(segments: List[dict], shots: List[Path],
+                           interval: float, max_per: int = 3) -> Dict[int, List[Path]]:
+    """把按固定间隔采样的截图归到它所属的语音段落, 每段最多 max_per 张.
+
+    第 k 张截图的近似时间 = k*interval; 落在哪一段就归那一段,
+    这样每张图都和它那一刻正在讲的内容绑在一起.
+    """
+    groups: Dict[int, List[Path]] = {i: [] for i in range(len(segments))}
+    if not segments or not shots or interval <= 0:
+        return groups
+    for k, sp in enumerate(shots):
+        t = k * interval
+        idx = next((i for i, sg in enumerate(segments)
+                    if sg["start"] <= t <= sg["end"]), None)
+        if idx is None:
+            idx = min(range(len(segments)),
+                      key=lambda i: min(abs(t - segments[i]["start"]),
+                                        abs(t - segments[i]["end"])))
+        groups[idx].append(sp)
+    for i, arr in list(groups.items()):
+        if len(arr) > max_per:
+            if max_per > 1:
+                step = (len(arr) - 1) / (max_per - 1)
+                groups[i] = [arr[round(j * step)] for j in range(max_per)]
+            else:
+                groups[i] = arr[:max_per]
+    return groups
+
+
+_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+
+
+def _shrink_image(raw: bytes, max_edge: int) -> bytes:
+    """按「长边不超过 max_edge」等比缩小图片, 失败或无需缩小时返回原始字节.
+
+    Markdown 本身无法控制图片显示尺寸(HTML <img width> 在 IMA 里不被解析),
+    所以只能真的缩小像素 —— 顺带把内嵌 base64 的体积也降下来.
+    """
+    if not max_edge or max_edge <= 0 or not raw:
+        return raw
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(raw)) as im:
+            w, h = im.size
+            long_edge = max(w, h)
+            if long_edge <= max_edge:
+                return raw
+            scale = max_edge / long_edge
+            out = im.convert("RGB").resize(
+                (max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)
+            buf = io.BytesIO()
+            out.save(buf, format="JPEG", quality=85, optimize=True)
+            return buf.getvalue()
+    except Exception as exc:
+        log(f"图片缩放不可用, 用原图: {exc}")
+        return raw
+
+
+def _img_ref(sp: Path, shots_dir_name: str, embed: bool, max_edge: int = 1000) -> str:
+    """生成 markdown 图片引用.
+
+    embed=True  -> 图片按 max_edge 缩小后转 data:image base64 内嵌, 笔记自带图片.
+    embed=False -> 相对路径引用, 笔记体积小, 但依赖本地截图文件(不缩放).
+    """
+    if embed:
+        try:
+            mime = _MIME.get(sp.suffix.lower(), "image/jpeg")
+            b64 = base64.b64encode(_shrink_image(sp.read_bytes(), max_edge)).decode("ascii")
+            return f"![](data:{mime};base64,{b64})"
+        except Exception as exc:  # 读取失败则降级为路径引用, 不影响笔记生成
+            log(f"图片内嵌失败, 回退相对路径: {sp.name} ({exc})")
+    return f"![]({shots_dir_name}/{sp.name})"
+
+
 def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List[Path],
-               shots_dir_name: str = "截图") -> str:
+               shots_dir_name: str = "截图", segments: Optional[List[dict]] = None,
+               shot_interval: float = 0, embed_images: bool = True,
+               img_max_edge: int = 1000) -> str:
     from datetime import datetime
     today = datetime.now().strftime("%Y-%m-%d")
     lines: List[str] = []
@@ -382,7 +511,6 @@ def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List
     add()
     platform = "抖音" if is_douyin else "微信视频号"
     add(f"> **来源**：{platform} · 作者 {meta.get('author','')} · 时长 {meta.get('duration','')}")
-    add("> **处理**：sph-download-skill v2 · 下载(BugPk) → 转写(SenseVoiceSmall) → 总结(GLM-4-9B) → 关键帧截图")
     add(f"> **日期**：{today}")
     add()
     add("---")
@@ -408,43 +536,49 @@ def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List
         add()
         add(summary.get("segmented", ""))
         add()
-    if shots:
+    seg_shots = group_shots_by_segment(segments or [], shots, shot_interval) if segments else {}
+    if segments:
+        # 图文对照: 每段语音原文 + 该时段的关键帧, 图片紧跟它所对应的内容
         add("---")
         add()
-        add(sec("关键帧截图"))
+        add(sec("逐字稿与关键帧（图文对照）"))
         add()
-        for i, sp in enumerate(shots, 1):
-            t = (i - 1) * (4 if "card" in str(sp.parent).lower() else 20)
-            # 图片必须独立成段: IMA 的 Markdown 解析不支持行内 ![](), 会被静默丢弃
-            add(f"> 帧 {i}（约 {t}s）：")
+        for i, seg in enumerate(segments):
+            # 正文直接写原话(不用引用块): blockquote 会渲染成灰色小字, 不显眼.
+            # 段落时间轴仍保存在「元数据.json」的 segments 字段里, 需要时可再生成.
+            add(seg["text"])
             add()
-            add(f"![]({shots_dir_name}/{sp.name})")
+            for sp in seg_shots.get(i, []):
+                # 图片必须独立成段: IMA 的 Markdown 解析不支持行内 ![](), 会被静默丢弃
+                add(_img_ref(sp, shots_dir_name, embed_images, img_max_edge))
+                add()
+        add("> 注：图片按语音时间轴对齐到对应段落；ASR 对专名/口语可能有识别误差，可忽略。")
+        add()
+    else:
+        # 降级(无逐句时间戳): 关键帧单列 + 逐字稿
+        if shots:
+            add("---")
             add()
-    if transcript:
-        add("---")
-        add()
-        add(sec("逐字稿（ASR 原始输出）"))
-        add()
-        for p in paras:
-            add(p)
+            add(sec("关键帧截图"))
             add()
-        add("> 注：ASR 对专名/口语可能有识别误差，`🎼` 为语气停顿误识别，可忽略。")
-        add()
-    # 内容信息移到末尾
-    add("---")
-    add()
-    add(sec("内容信息"))
-    add()
-    add("| 项 | 值 |")
-    add("|---|---|")
-    add(f"| 来源平台 | {platform} |")
-    add(f"| 作者 | {meta.get('author','')} |")
-    add(f"| 时长 | {meta.get('duration','')} |")
-    add(f"| 分辨率 | {meta.get('width')}x{meta.get('height')} |")
-    add(f"| 文件大小 | {round(meta.get('size_bytes',0)/1024/1024,1)} MB |")
-    add(f"| 分享链接 | {meta.get('share_url','')} |")
-    if transcript:
-        add(f"| 逐字稿字数 | {len(transcript)} 字 |")
+            for i, sp in enumerate(shots, 1):
+                t = int((i - 1) * (shot_interval or 0))
+                add(f"> 帧 {i}（约 {t}s）：")
+                add()
+                add(_img_ref(sp, shots_dir_name, embed_images, img_max_edge))
+                add()
+        if transcript:
+            add("---")
+            add()
+            add(sec("逐字稿（ASR 原始输出）"))
+            add()
+            for p in paras:
+                add(p)
+                add()
+            add("> 注：ASR 对专名/口语可能有识别误差，`🎼` 为语气停顿误识别，可忽略。")
+            add()
+    # 不输出「内容信息」段: 原视频分享链接属于他人内容, 留存在笔记里可能带来
+    # 版权/投诉风险. 平台、作者、时长已在开头两行元信息中体现, 无需重复.
     return "\n".join(lines)
 
 
@@ -497,53 +631,86 @@ def sync_to_ima(note_md: str, title: str, kb_id: str, shots: List[Path]) -> dict
         if m.start() > last:
             segs.append((False, body[last:m.start()]))
         src = m.group(2).strip()
-        p = Path(path_map.get(Path(src).name, src))
-        if p.is_file():
-            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-            segs.append((True, f"![{m.group(1)}](data:image/jpeg;base64,{b64})"))
+        if src.startswith(("data:image/", "http://", "https://")):
+            # 笔记图片已是 base64 内嵌 / 公网 URL, 原样交给 IMA, 不重复编码
+            segs.append((True, m.group(0)))
             n_img += 1
         else:
-            segs.append((False, m.group(0)))
+            p = Path(path_map.get(Path(src).name, src))
+            if p.is_file():
+                mime = _MIME.get(p.suffix.lower(), "image/jpeg")
+                b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+                segs.append((True, f"![{m.group(1)}](data:{mime};base64,{b64})"))
+                n_img += 1
+            else:
+                segs.append((False, m.group(0)))
         last = m.end()
     if last < len(body):
         segs.append((False, body[last:]))
 
-    batches: List[str] = []
-    cur, cnt = "", 0
-    for is_img, t in segs:
-        cur += t
+    batches: List[List[tuple]] = []
+    cur: List[tuple] = []
+    cnt, cur_bytes = 0, 0
+    # 单批上限: 图 5 张 / 280KB. IMA 的 Markdown2Json 对接近 400KB 的批次会解析
+    # 失败(整批文字+图一起丢), 留足余量比压到极限更可靠.
+    LIMIT_IMGS, LIMIT_BYTES = 5, 280 * 1024
+    for seg in segs:
+        is_img, t = seg
+        tb = len(t.encode())
+        # 放图片前先查容量: 图片大小差异大, 只限张数可能让单批过大被 IMA 拒收
+        if is_img and cur and (cnt >= LIMIT_IMGS or cur_bytes + tb >= LIMIT_BYTES):
+            batches.append(cur)
+            cur, cnt, cur_bytes = [], 0, 0
+        cur.append(seg)
+        cur_bytes += tb
         if is_img:
             cnt += 1
-            if cnt >= 5:
+            if cnt >= LIMIT_IMGS:
                 batches.append(cur)
-                cur, cnt = "", 0
-    if cur.strip():
+                cur, cnt, cur_bytes = [], 0, 0
+    if cur and "".join(t for _, t in cur).strip():
         batches.append(cur)
 
     # 3. 逐批追加: 一批里文字与图片交错, IMA 按 markdown 顺序生成
     #    文字节点 + cloud_image 图片节点, 图片因此内联在「帧 N」之后.
-    images_ok, ok_batches, failed = 0, 0, 0
-    for bi, batch in enumerate(batches, 1):
-        ok = False
+    def push(part: List[tuple], label: str) -> int:
+        """追加一段内容, 返回成功写入的图片数.
+
+        限流 -> 退避重试; 解析失败 -> 对半拆小重试(append 是按序拼接, 拆开后
+        顺序不变), 避免一个坏批次把这批文字和图片整体丢掉.
+        """
+        batch = "".join(t for _, t in part)
+        if not batch.strip():
+            return 0
         for attempt in range(5):
             rr = ima_api_call("openapi/note/v1/append_doc",
                               {"note_id": note_id, "content_format": 1, "content": batch},
                               cid, key)
             if rr.get("code") == 0:
-                images_ok += batch.count("data:image/jpeg;base64,")
-                ok_batches += 1
-                ok = True
-                break
+                return batch.count("data:image/")
             msg = str(rr.get("msg", ""))
-            if "频率" in msg or "超限" in msg or "rate" in msg.lower():
+            if any(k in msg for k in ("频率", "超限")) or "rate" in msg.lower():
                 wait = 3 * (attempt + 1)
-                log(f"IMA 限流, {wait}s 后重试 (批 {bi}/{len(batches)})")
+                log(f"IMA 限流, {wait}s 后重试 (批 {label})")
                 time.sleep(wait)
                 continue
-            log(f"追加失败 (批 {bi}/{len(batches)}): {msg}")
+            log(f"追加失败 (批 {label}): {msg}")
             break
-        if not ok:
+        if len(part) > 1:
+            mid = len(part) // 2
+            log(f"批 {label} 拆半重试")
+            return push(part[:mid], f"{label}a") + push(part[mid:], f"{label}b")
+        log(f"批 {label} 仍失败, 跳过该段")
+        return 0
+
+    images_ok, ok_batches, failed = 0, 0, 0
+    for bi, part in enumerate(batches, 1):
+        got = push(part, f"{bi}/{len(batches)}")
+        if got or "".join(t for _, t in part).strip():
+            ok_batches += 1
+        else:
             failed += 1
+        images_ok += got
         time.sleep(0.5)
     log(f"正文写入完成: {len(batches)} 批, 内联图片 {images_ok}/{n_img}"
         + (f", 失败 {failed} 批" if failed else ""))
@@ -580,6 +747,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="截图采样模式: cards=卡片视频密采样, talk=口播视频疏采样, off=不截图")
     parser.add_argument("--ima-kb-id", default=os.environ.get("IMA_KB_ID", DEFAULT_IMA_KB_ID),
                         help=f"IMA 知识库 ID (默认 {DEFAULT_IMA_KB_ID}=视频号收藏)")
+    parser.add_argument("--no-embed-images", action="store_true",
+                        help="笔记图片改用相对路径引用 (~/…/截图/frame_N.jpg), 默认是 base64 内嵌")
+    parser.add_argument("--max-shots", type=int, default=int(os.environ.get("SPH_MAX_SHOTS", "40")),
+                        help="截图总帧数上限 (默认 40): 长视频自动拉大间隔, 避免笔记过大")
+    parser.add_argument("--img-max-edge", type=int,
+                        default=int(os.environ.get("SPH_IMG_MAX_EDGE", "1000")),
+                        help="内嵌图片的长边像素上限 (默认 1000, 0=不缩放用原图)")
     args = parser.parse_args(argv)
 
     share_url = args.url.strip()
@@ -598,7 +772,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             log(f"official metadata unavailable: {exc}")
             payload, official_meta = None, {}
     else:
-        log("检测到抖音链接, 直接用 BugPk 公开解析")
+        log("检测到抖音链接, 用公开解析 (BugPk 优先, 备用源兜底)")
     chosen = None
     if payload:
         urls = video_urls_from_official(payload)
@@ -606,8 +780,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             chosen = dict(urls[0], title=official_meta.get("title", ""), author=official_meta.get("author", ""), size=None)
     if not chosen:
         if not douyin:
-            log("official feed 无可播直链, 回退 BugPk 公开解析")
-        chosen = bugpk_parse(share_url)
+            log("official feed 无可播直链, 回退公开解析")
+        chosen = public_parse(share_url)
         chosen.setdefault("title", official_meta.get("title", ""))
         chosen.setdefault("author", official_meta.get("author", ""))
 
@@ -635,7 +809,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if douyin and attempt == 0:
             log("重新解析抖音短链, 换新直链重试...")
             try:
-                fresh = bugpk_parse(share_url)
+                fresh = public_parse(share_url)
                 candidates = fresh.get("candidates") or [{"url": fresh["url"]}]
                 chosen.update(fresh)
             except Exception as exc:
@@ -657,7 +831,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # 3) 完整笔记
     if not args.no_note:
-        transcript, summary, shots = "", None, []
+        transcript, summary, shots, segments = "", None, [], []
         key = get_siliconflow_key()
         if key:
             try:
@@ -665,16 +839,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                 wav = work / "音频.wav"
                 subprocess.run([ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-i", str(mp4),
                                 "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav), "-y"], check=True)
-                # ASR
-                log("转写中 (SenseVoiceSmall)...")
+                # ASR: verbose_json 拿逐句时间戳, 用于把截图对齐到对应内容
+                log("转写中 (XingChenASR-V3.2, 含时间戳)...")
                 import_openai = __import__("openai").OpenAI
                 base = os.environ.get("SILICONFLOW_BASE_URL", SF_BASE_URL)
                 client = import_openai(api_key=key, base_url=base)
                 with open(wav, "rb") as f:
                     resp = client.audio.transcriptions.create(
-                        model=os.environ.get("ASR_MODEL", ASR_MODEL), file=f)
+                        model=os.environ.get("ASR_MODEL", ASR_MODEL), file=f,
+                        response_format="verbose_json")
                 transcript = (getattr(resp, "text", "") or "").strip()
-                log(f"转写完成: {len(transcript)} 字")
+                for sg in (getattr(resp, "segments", None) or []):
+                    if isinstance(sg, dict):
+                        st, en, tx = sg.get("start"), sg.get("end"), sg.get("text")
+                    else:
+                        st, en, tx = getattr(sg, "start", None), getattr(sg, "end", None), getattr(sg, "text", "")
+                    tx = (tx or "").strip()
+                    if tx and st is not None and en is not None:
+                        segments.append({"start": float(st), "end": float(en), "text": tx})
+                log(f"转写完成: {len(transcript)} 字, {len(segments)} 段带时间戳")
                 # 总结
                 log("AI 总结中 (GLM-4-9B)...")
                 summary = {}
@@ -697,14 +880,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             log("未检测到 SILICONFLOW_API_KEY, 只生成元数据笔记")
         # 截图
+        # 截图: 间隔按时长自适应, 长视频自动拉疏(否则帧数爆表导致笔记过大)
+        shot_iv = shot_interval_for(args.shots, meta.get("duration_sec") or 0, args.max_shots)
         if args.shots != "off":
-            log(f"采样关键帧 ({args.shots} 模式)...")
+            log(f"采样关键帧 ({args.shots} 模式, 约 {shot_iv:.1f}s 一帧)...")
             try:
-                shots = extract_keyframes(mp4, work / "截图", mode=args.shots)
+                shots = extract_keyframes(mp4, work / "截图", mode=args.shots,
+                                          duration=meta.get("duration_sec") or 0,
+                                          max_shots=args.max_shots)
             except Exception as e:
                 log(f"截图失败: {e}")
                 shots = []
-        note_md = build_note(meta, transcript, summary, shots)
+        if segments:
+            # 保存逐句时间轴: 之后调整配图密度/重新排版无需再跑一遍 ASR
+            meta["segments"] = segments
+            (work / "元数据.json").write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        note_md = build_note(meta, transcript, summary, shots, segments=segments,
+                             shot_interval=shot_iv,
+                             embed_images=not args.no_embed_images,
+                             img_max_edge=args.img_max_edge)
         note_path = work / "笔记.md"
         note_path.write_text(note_md, encoding="utf-8")
         result["note_path"] = str(note_path.resolve())

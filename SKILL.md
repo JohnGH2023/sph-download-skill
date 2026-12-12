@@ -16,11 +16,12 @@ v2 相比 v1 新增：完整笔记（转写 + AI 总结 + 关键帧截图）、�
 ## 原理
 
 一条命令跑完整链路：
-1. 官方 `get_feed_info` 拿元数据；无直链时回退 BugPk 公开解析拿视频直链（无需 Cookie）。
+1. 官方 `get_feed_info` 拿元数据；无直链时走公开解析拿视频直链（无需 Cookie）：
+   BugPk 为主，返回 503 时自动切 aiys 备用源。
 2. 下载 MP4 到指定文件夹（默认 `~/wps云盘/视频号下载/<sph_id>_<标题>/`）。
-3. SiliconFlow SenseVoiceSmall 转写逐字稿 → GLM-4-9B 生成摘要/PREP/分段。
-4. ffmpeg 采样关键帧截图（cards 卡片视频密采样 / talk 口播疏采样）。
-5. 生成完整 Markdown 笔记（图片独立成段，内联在「帧 N」说明之后）→ 创建 IMA 笔记 → 按 markdown 顺序分批写入正文与图片 → 加入「视频号收藏」知识库。
+3. SiliconFlow `XingChenASR-V3.2`（免费）转写，`verbose_json` 拿到**逐句起止时间** → GLM-4-9B 生成摘要/PREP/分段。
+4. ffmpeg 采样关键帧截图（cards 每 4 秒 / talk 每 20 秒）。
+5. 图文对照成稿：按语音时间轴分段，每段「原文 + 该时段关键帧」，图片紧跟它所对应的内容；再创建 IMA 笔记 → 按 markdown 顺序分批写入正文与图片 → 加入「视频号收藏」知识库。
 
 ## 凭证（不写入脚本/产物，读环境变量或本地文件）
 
@@ -49,6 +50,9 @@ python3 scripts/sph_download.py "SHARE_URL" --no-sync
 # v1 行为：只下载不生成笔记
 python3 scripts/sph_download.py "SHARE_URL" --no-note
 
+# 笔记图片改用相对路径引用（默认是 base64 内嵌，文件会大几 MB）
+python3 scripts/sph_download.py "SHARE_URL" --no-embed-images
+
 # 换 IMA 知识库
 python3 scripts/sph_download.py "SHARE_URL" --ima-kb-id "ima_kb_xxxx"
 ```
@@ -61,6 +65,9 @@ python3 scripts/sph_download.py "SHARE_URL" --ima-kb-id "ima_kb_xxxx"
 | `--shots` | `cards`（默认，每4秒）/ `talk`（每20秒）/ `off`（不截图） |
 | `--no-note` | 只下载，不生成笔记 |
 | `--no-sync` | 不同步 IMA |
+| `--no-embed-images` | 笔记图片用相对路径引用（默认 base64 内嵌，笔记自带图片、删截图目录也不失效） |
+| `--max-shots` | 截图总帧数上限，默认 `40`；长视频按 `时长/上限` 自动拉大间隔 |
+| `--img-max-edge` | 内嵌图片长边像素上限，默认 `1000`（0 = 不缩放用原图） |
 | `--ima-kb-id` | IMA 知识库 ID，默认 `ima_kb_OPRExUJV`（视频号收藏） |
 
 ## 依赖
@@ -73,7 +80,7 @@ python3 scripts/sph_download.py "SHARE_URL" --ima-kb-id "ima_kb_xxxx"
 
 输出目录下按 `<sph_id>_<标题>/` 建子目录，含：
 - `原视频.mp4`
-- `笔记.md`（元数据 + 摘要 + PREP + 分段 + 截图 + 逐字稿）
+- `笔记.md`（元数据 + 摘要 + PREP + 分段 + 截图 + 逐字稿；**不含「内容信息」段与原视频分享链接**）
 - `元数据.json`（不含签名直链/token）
 - `截图/frame_*.jpg`
 
@@ -83,5 +90,7 @@ python3 scripts/sph_download.py "SHARE_URL" --ima-kb-id "ima_kb_xxxx"
 
 - 默认无需 Cookie；公开解析失败时如实说明，不要索要 Cookie。
 - 不把 Cookie/token/签名直链写进脚本、文档、日志或产物。
+- 笔记正文不沉淀原视频分享链接/平台元信息表：链接指向他人内容，留存在笔记里可能
+  引发版权投诉或纠纷。开头保留「来源平台+作者+时长」和「日期」两行即可。
 - 不编造下载/同步结果；失败项在 JSON 里标明。
 - 一次多个链接逐个处理，单个失败继续下一个，最后汇总。
