@@ -485,6 +485,16 @@ def _img_ref(sp: Path, shots_dir_name: str, embed: bool, max_edge: int = 1000) -
     return f"![]({shots_dir_name}/{sp.name})"
 
 
+def _looks_like_refusal(text: str) -> bool:
+    """判断 LLM 输出是不是「请提供内容」这类对话式答复(而非真正的摘要)."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    head = t[:60]
+    bad = ("请提供", "无法进行总结", "无法总结", "内容缺失", "没有提供", "您需要总结", "抱歉")
+    return any(b in head for b in bad)
+
+
 def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List[Path],
                shots_dir_name: str = "截图", segments: Optional[List[dict]] = None,
                shot_interval: float = 0, embed_images: bool = True,
@@ -523,6 +533,9 @@ def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List
         counter[0] += 1
         return f"## {cn[counter[0] - 1]}、{name}"
 
+    if not transcript and not summary:
+        add("> 本视频没有语音内容（可能是图文卡片或纯音乐），因此未生成转写与摘要，仅保留关键帧截图。")
+        add()
     if summary:
         add(sec("AI 一句话摘要"))
         add()
@@ -858,18 +871,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if tx and st is not None and en is not None:
                         segments.append({"start": float(st), "end": float(en), "text": tx})
                 log(f"转写完成: {len(transcript)} 字, {len(segments)} 段带时间戳")
-                # 总结
-                log("AI 总结中 (GLM-4-9B)...")
-                summary = {}
-                prompts = [("summary", PROMPT_SUMMARY, 600), ("prep", PROMPT_PREP, 1200),
-                           ("segmented", PROMPT_SEGMENT, 2000)]
-                for field, prompt, max_tok in prompts:
-                    r = client.chat.completions.create(
-                        model=os.environ.get("LLM_MODEL", LLM_MODEL),
-                        messages=[{"role": "system", "content": prompt},
-                                  {"role": "user", "content": transcript[:6000]}],
-                        max_tokens=max_tok, temperature=0.3)
-                    summary[field] = (r.choices[0].message.content or "").strip()
+                if not transcript:
+                    # 无语音视频(纯图文卡片/卡点音乐): 摘要、PREP、分段必须留空.
+                    # 空字符串喂给 LLM 会让它自由发挥, 编出与视频无关的内容.
+                    log("转写为空(视频无语音), 跳过 AI 总结, 不生成摘要以免模型编造")
+                    summary = None
+                else:
+                    log("AI 总结中 (GLM-4-9B)...")
+                    summary = {}
+                    prompts = [("summary", PROMPT_SUMMARY, 600), ("prep", PROMPT_PREP, 1200),
+                               ("segmented", PROMPT_SEGMENT, 2000)]
+                    for field, prompt, max_tok in prompts:
+                        r = client.chat.completions.create(
+                            model=os.environ.get("LLM_MODEL", LLM_MODEL),
+                            messages=[{"role": "system", "content": prompt},
+                                      {"role": "user", "content": transcript[:6000]}],
+                            max_tokens=max_tok, temperature=0.3)
+                        val = (r.choices[0].message.content or "").strip()
+                        # 模型偶尔不按要求输出, 而是回「请提供文本」这类对话式答复; 视为无效
+                        summary[field] = "" if _looks_like_refusal(val) else val
+                    if not any(summary.values()):
+                        log("LLM 未产出有效摘要, 按无摘要处理")
+                        summary = None
                 try:
                     wav.unlink()
                 except Exception:
