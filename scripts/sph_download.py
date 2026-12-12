@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""视频号下载 + 完整笔记 + IMA 同步 Skill (v2.0.0).
+"""视频号下载 + 完整笔记 + IMA 同步 Skill (v2.1.0).
 
 把微信视频号分享链接 (https://weixin.qq.com/sph/...) 处理成:
   1. 本地 MP4 (BugPk 公开解析, 默认无需 Cookie)
@@ -585,7 +585,7 @@ def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List
 # --------------------------------------------------------------------------- IMA 同步
 def ima_api_call(api_path: str, body: dict, cid: str, key: str) -> dict:
     """直接调用 IMA OpenAPI (不依赖 ima-skill 安装)."""
-    version = "2.0.0"
+    version = "2.1.0"
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         f"https://ima.qq.com/{api_path}", data=payload, method="POST",
