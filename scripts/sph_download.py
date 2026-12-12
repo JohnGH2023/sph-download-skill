@@ -374,47 +374,42 @@ def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List
             short_title = short_title[:cut + 1]
         else:
             short_title = short_title.rstrip("，,。！？!? ；;") + "…"
-    add(f"# {short_title}")
+    is_douyin = bool(meta.get("is_douyin"))
+    prefix = "抖音号笔记｜" if is_douyin else "视频号笔记｜"
+    add(f"# {prefix}{short_title}")
     add()
-    platform = "抖音" if meta.get("is_douyin") else "微信视频号"
+    platform = "抖音" if is_douyin else "微信视频号"
     add(f"> **来源**：{platform} · 作者 {meta.get('author','')} · 时长 {meta.get('duration','')}")
     add("> **处理**：sph-download-skill v2 · 下载(BugPk) → 转写(SenseVoiceSmall) → 总结(GLM-4-9B) → 关键帧截图")
     add(f"> **日期**：{today}")
     add()
     add("---")
     add()
-    add("## 一、内容信息")
-    add()
-    add("| 项 | 值 |")
-    add("|---|---|")
-    add(f"| 作者 | {meta.get('author','')} |")
-    add(f"| 时长 | {meta.get('duration','')} |")
-    add(f"| 分辨率 | {meta.get('width')}x{meta.get('height')} |")
-    add(f"| 文件大小 | {round(meta.get('size_bytes',0)/1024/1024,1)} MB |")
-    add(f"| 分享链接 | {meta.get('share_url','')} |")
-    if transcript:
-        add(f"| 逐字稿字数 | {len(transcript)} 字 |")
-    add()
+
+    # 段落序号动态生成, 保证任何降级组合下都连续; 「内容信息」固定放最后
+    cn = "一二三四五六七八九十"
+    counter = [0]
+    def sec(name: str) -> str:
+        counter[0] += 1
+        return f"## {cn[counter[0] - 1]}、{name}"
+
     if summary:
-        add("---")
-        add()
-        add("## 二、AI 一句话摘要")
+        add(sec("AI 一句话摘要"))
         add()
         add(summary.get("summary", ""))
         add()
-        add("## 三、PREP 结构化小结")
+        add(sec("PREP 结构化小结"))
         add()
         add(summary.get("prep", ""))
         add()
-        add("## 四、内容分段")
+        add(sec("内容分段"))
         add()
         add(summary.get("segmented", ""))
         add()
     if shots:
         add("---")
         add()
-        sec = "五" if summary else "二"
-        add(f"## {sec}、关键帧截图")
+        add(sec("关键帧截图"))
         add()
         for i, sp in enumerate(shots, 1):
             t = (i - 1) * (4 if "card" in str(sp.parent).lower() else 20)
@@ -423,13 +418,28 @@ def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List
     if transcript:
         add("---")
         add()
-        sec = "六" if summary else ("三" if shots else "二")
-        add(f"## {sec}、逐字稿（ASR 原始输出）")
+        add(sec("逐字稿（ASR 原始输出）"))
         add()
         for p in paras:
             add(p)
             add()
         add("> 注：ASR 对专名/口语可能有识别误差，`🎼` 为语气停顿误识别，可忽略。")
+        add()
+    # 内容信息移到末尾
+    add("---")
+    add()
+    add(sec("内容信息"))
+    add()
+    add("| 项 | 值 |")
+    add("|---|---|")
+    add(f"| 来源平台 | {platform} |")
+    add(f"| 作者 | {meta.get('author','')} |")
+    add(f"| 时长 | {meta.get('duration','')} |")
+    add(f"| 分辨率 | {meta.get('width')}x{meta.get('height')} |")
+    add(f"| 文件大小 | {round(meta.get('size_bytes',0)/1024/1024,1)} MB |")
+    add(f"| 分享链接 | {meta.get('share_url','')} |")
+    if transcript:
+        add(f"| 逐字稿字数 | {len(transcript)} 字 |")
     return "\n".join(lines)
 
 
