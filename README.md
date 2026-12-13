@@ -40,6 +40,8 @@ python3 scripts/sph_download.py "https://weixin.qq.com/sph/AbDDO7T8jp"
 | `--ima-kb-id` | `ima_kb_OPRExUJV` | 目标知识库（视频号收藏） |
 | `--no-embed-images` | 关（即默认内嵌） | 图片改用相对路径引用；默认把图片 base64 内嵌进笔记，删掉截图目录笔记也不失效 |
 | `--max-shots` | `40` | 截图总帧数上限。长视频自动拉大采样间隔，避免笔记体积失控 |
+| `--min-duration` | `20` | 时长低于该秒数只下载原视频，不转写/不截图/不生成笔记/不入库（`0` = 不限制） |
+| `--force-note` | 关 | 即使视频过短或无语音，也照常生成笔记并入库 |
 | `--img-max-edge` | `1000` | 内嵌图片长边像素上限（0 = 原尺寸）。Markdown 无法控显示尺寸，因此真缩像素 |
 
 ## 输出

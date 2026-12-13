@@ -756,6 +756,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="视频/笔记输出目录 (默认 ~/wps云盘/视频号下载)")
     parser.add_argument("--no-note", action="store_true", help="只下载, 不生成笔记 (v1 行为)")
     parser.add_argument("--no-sync", action="store_true", help="不同步到 IMA")
+    parser.add_argument("--min-duration", type=int,
+                        default=int(os.environ.get("SPH_MIN_DURATION", "20")),
+                        help="时长低于该秒数只下载原视频, 不转写/不截图/不生成笔记/不入库 "
+                             "(默认 20, 0=不限制)")
+    parser.add_argument("--force-note", action="store_true",
+                        help="即使视频过短或无语音, 也照常生成笔记并入库")
     parser.add_argument("--shots", choices=["cards", "talk", "off"], default="cards",
                         help="截图采样模式: cards=卡片视频密采样, talk=口播视频疏采样, off=不截图")
     parser.add_argument("--ima-kb-id", default=os.environ.get("IMA_KB_ID", DEFAULT_IMA_KB_ID),
@@ -842,6 +848,16 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     result = dict(meta)
 
+    # 过短视频(几秒的图文卡片 / 卡点切片)只保留视频: 没有内容可写, 入库只会变成噪音
+    _dur = probe["duration_sec"] or 0
+    if not args.force_note and args.min_duration and _dur < args.min_duration:
+        log(f"时长 {_dur:.0f}s 短于 {args.min_duration}s, 只下载: 跳过转写/截图/笔记/入库")
+        result["skipped"] = "too_short"
+        result["skip_reason"] = (f"视频仅 {_dur:.0f} 秒, 低于 --min-duration {args.min_duration} 秒, "
+                                 f"已保留原视频但不生成笔记、不入知识库")
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
     # 3) 完整笔记
     if not args.no_note:
         transcript, summary, shots, segments = "", None, [], []
@@ -902,6 +918,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 summary = None
         else:
             log("未检测到 SILICONFLOW_API_KEY, 只生成元数据笔记")
+        # 无语音(纯图文卡片 / 纯音乐): 没有逐字稿, 截图也没有对应内容, 只保留原视频
+        if key and not transcript and not args.force_note:
+            log("无语音内容, 只下载: 跳过截图/笔记/入库")
+            try:
+                (work / "音频.wav").unlink()
+            except Exception:
+                pass
+            result["skipped"] = "no_speech"
+            result["skip_reason"] = "视频没有语音内容(可能是图文卡片或纯音乐), 已保留原视频但不生成笔记、不入知识库"
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         # 截图
         # 截图: 间隔按时长自适应, 长视频自动拉疏(否则帧数爆表导致笔记过大)
         shot_iv = shot_interval_for(args.shots, meta.get("duration_sec") or 0, args.max_shots)
