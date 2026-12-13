@@ -210,20 +210,26 @@ def aiys_parse(share_url: str) -> dict:
     return _choice_from_payload(payload, "aiys")
 
 
-def public_parse(share_url: str) -> dict:
-    """多源解析: 主源失败自动换备用源, 避免单点故障."""
-    errors = []
-    for fn in (bugpk_parse, aiys_parse):
-        try:
-            res = fn(share_url)
-            if errors:
-                log(f"已用备用源解析成功: {res.get('source')}")
-            return res
-        except Exception as exc:
-            msg = str(exc)[:120]
-            log(f"{fn.__name__} 失败: {msg}")
-            errors.append(msg)
-    raise DownloadError("所有解析源均失败 -> " + " | ".join(errors))
+def public_parse(share_url: str, rounds: int = 2) -> dict:
+    """多源解析: 主源失败自动换备用源; 全挂时等 5s 整体重试(公开解析源常抽风)."""
+    last_errors: List[str] = []
+    for rnd in range(rounds):
+        errors: List[str] = []
+        for fn in (bugpk_parse, aiys_parse):
+            try:
+                res = fn(share_url)
+                if errors or rnd:
+                    log(f"解析成功 (第 {rnd + 1} 轮, 源={res.get('source')})")
+                return res
+            except Exception as exc:
+                msg = str(exc)[:120]
+                log(f"{fn.__name__} 失败: {msg}")
+                errors.append(msg)
+        last_errors = errors
+        if rnd < rounds - 1:
+            log(f"所有源失败, 5s 后整体重试 ({rnd + 1}/{rounds})...")
+            time.sleep(5)
+    raise DownloadError("所有解析源均失败 -> " + " | ".join(last_errors))
 
 
 def download_file(url: str, dest: Path, expected_size: Optional[int] = None) -> int:
@@ -495,6 +501,49 @@ def _looks_like_refusal(text: str) -> bool:
     return any(b in head for b in bad)
 
 
+VISUAL_MODEL = "Qwen/Qwen3-VL-8B-Instruct"
+VISUAL_PROMPT = ("你是一个视频内容分析助手。看这张视频截图, 输出:\n"
+                 "1) 画面中所有可见文字(逐字抄录, 保持原有分行; 没有文字就写「无文字」);\n"
+                 "2) 一句话场景描述。\n只输出这两部分, 不要其他内容。")
+
+
+def visual_transcript(frames: List[Path], client, duration_sec: float) -> tuple[str, List[dict]]:
+    """无口播视频: 用视觉模型逐帧读取画面文字与场景, 生成伪转写.
+
+    返回 (拼接文本, segments); frames 为空时返回 ("", []).
+    每帧独立成段(start=end=帧时间点), 供截图按段对齐.
+    """
+    parts: List[str] = []
+    segs: List[dict] = []
+    if not frames:
+        return "", []
+    n = len(frames)
+    for i, sp in enumerate(frames):
+        t = (i + 0.5) * (duration_sec / n) if duration_sec else i * 4
+        try:
+            b64 = base64.b64encode(sp.read_bytes()).decode("ascii")
+            r = client.chat.completions.create(
+                model=os.environ.get("VISUAL_MODEL", VISUAL_MODEL),
+                messages=[{"role": "system", "content": VISUAL_PROMPT},
+                          {"role": "user", "content": [
+                              {"type": "text",
+                               "text": f"请分析这张视频截图(第 {i + 1}/{n} 张, 约 {t:.0f} 秒处)。"},
+                              {"type": "image_url",
+                               "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}]}],
+                max_tokens=500, temperature=0.2)
+            txt = (r.choices[0].message.content or "").strip()
+            if _looks_like_refusal(txt):
+                txt = ""
+        except Exception as e:
+            log(f"视觉识别失败(帧 {i + 1}/{n}): {e}")
+            txt = ""
+        if txt:
+            parts.append(f"[{format_duration(t)}] {txt}")
+            segs.append({"start": float(t), "end": float(t), "text": txt})
+        time.sleep(0.3)
+    return "\n\n".join(parts), segs
+
+
 def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List[Path],
                shots_dir_name: str = "截图", segments: Optional[List[dict]] = None,
                shot_interval: float = 0, embed_images: bool = True,
@@ -554,7 +603,8 @@ def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List
         # 图文对照: 每段语音原文 + 该时段的关键帧, 图片紧跟它所对应的内容
         add("---")
         add()
-        add(sec("逐字稿与关键帧（图文对照）"))
+        src = "画面识别内容" if meta.get("transcript_source") == "visual" else "逐字稿"
+        add(sec(f"{src}与关键帧（图文对照）"))
         add()
         for i, seg in enumerate(segments):
             # 正文直接写原话(不用引用块): blockquote 会渲染成灰色小字, 不显眼.
@@ -565,7 +615,10 @@ def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List
                 # 图片必须独立成段: IMA 的 Markdown 解析不支持行内 ![](), 会被静默丢弃
                 add(_img_ref(sp, shots_dir_name, embed_images, img_max_edge))
                 add()
-        add("> 注：图片按语音时间轴对齐到对应段落；ASR 对专名/口语可能有识别误差，可忽略。")
+        if meta.get("transcript_source") == "visual":
+            add("> 注：内容来自视觉模型逐帧识别的画面文字与场景（非语音转写），图片与该段文字一一对应。")
+        else:
+            add("> 注：图片按语音时间轴对齐到对应段落；ASR 对专名/口语可能有识别误差，可忽略。")
         add()
     else:
         # 降级(无逐句时间戳): 关键帧单列 + 逐字稿
@@ -848,9 +901,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     result = dict(meta)
 
-    # 过短视频(几秒的图文卡片 / 卡点切片)只保留视频: 没有内容可写, 入库只会变成噪音
     _dur = probe["duration_sec"] or 0
-    if not args.force_note and args.min_duration and _dur < args.min_duration:
+    key = get_siliconflow_key()
+    # 无 Key: 既不能 ASR 也不能视觉识别, 过短视频直接只下载(有 Key 的交给下面的流程判)
+    if not key and not args.force_note and args.min_duration and _dur < args.min_duration:
         log(f"时长 {_dur:.0f}s 短于 {args.min_duration}s, 只下载: 跳过转写/截图/笔记/入库")
         result["skipped"] = "too_short"
         result["skip_reason"] = (f"视频仅 {_dur:.0f} 秒, 低于 --min-duration {args.min_duration} 秒, "
@@ -861,7 +915,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     # 3) 完整笔记
     if not args.no_note:
         transcript, summary, shots, segments = "", None, [], []
-        key = get_siliconflow_key()
         if key:
             try:
                 # 提取音频
@@ -887,12 +940,39 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if tx and st is not None and en is not None:
                         segments.append({"start": float(st), "end": float(en), "text": tx})
                 log(f"转写完成: {len(transcript)} 字, {len(segments)} 段带时间戳")
+                if not transcript and not args.force_note:
+                    # 无口播视频(纯图文卡片/演示/卡点): 用视觉模型逐帧读取画面文字与场景,
+                    # 把识别结果当伪转写, 仍走总结流程; 识别不出内容才按无语音跳过
+                    log("无语音, 尝试用视觉模型逐帧读取画面内容...")
+                    try:
+                        vframes = (extract_keyframes(mp4, work / "截图", mode=args.shots,
+                                                      duration=meta.get("duration_sec") or 0,
+                                                      max_shots=args.max_shots)
+                                   if args.shots != "off" else [])
+                        vtext, vsegs = visual_transcript(vframes, client,
+                                                         probe["duration_sec"] or 0)
+                        if vtext:
+                            transcript, segments, shots = vtext, vsegs, vframes
+                            meta["transcript_source"] = "visual"
+                            log(f"视觉识别完成: {len(vtext)} 字, {len(vsegs)} 段")
+                        else:
+                            log("视觉识别也没有读到内容, 按无语音处理")
+                    except Exception as e:
+                        log(f"视觉识别失败: {e}, 按无语音处理")
                 if not transcript:
-                    # 无语音视频(纯图文卡片/卡点音乐): 摘要、PREP、分段必须留空.
-                    # 空字符串喂给 LLM 会让它自由发挥, 编出与视频无关的内容.
                     log("转写为空(视频无语音), 跳过 AI 总结, 不生成摘要以免模型编造")
                     summary = None
                 else:
+                    # 有语音但时长过短: 只下载(过短的语音切片做笔记没有价值;
+                    # 无口播的卡片视频靠视觉识别救回, 其内容来自画面, 不受此限)
+                    if (meta.get("transcript_source") != "visual"
+                            and not args.force_note and args.min_duration and _dur < args.min_duration):
+                        log(f"时长 {_dur:.0f}s 短于 {args.min_duration}s, 只下载: 跳过总结/截图/笔记/入库")
+                        result["skipped"] = "too_short"
+                        result["skip_reason"] = (f"视频仅 {_dur:.0f} 秒, 低于 --min-duration {args.min_duration} 秒, "
+                                                 f"已保留原视频但不生成笔记、不入知识库")
+                        print(json.dumps(result, ensure_ascii=False, indent=2))
+                        return 0
                     log("AI 总结中 (GLM-4-9B)...")
                     summary = {}
                     prompts = [("summary", PROMPT_SUMMARY, 600), ("prep", PROMPT_PREP, 1200),
@@ -918,21 +998,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                 summary = None
         else:
             log("未检测到 SILICONFLOW_API_KEY, 只生成元数据笔记")
-        # 无语音(纯图文卡片 / 纯音乐): 没有逐字稿, 截图也没有对应内容, 只保留原视频
+        # 无语音且视觉识别也没读到内容: 只保留原视频
         if key and not transcript and not args.force_note:
-            log("无语音内容, 只下载: 跳过截图/笔记/入库")
+            log("无语音且视觉识别无内容, 只下载: 跳过笔记/入库")
             try:
                 (work / "音频.wav").unlink()
             except Exception:
                 pass
             result["skipped"] = "no_speech"
-            result["skip_reason"] = "视频没有语音内容(可能是图文卡片或纯音乐), 已保留原视频但不生成笔记、不入知识库"
+            result["skip_reason"] = "视频没有语音内容, 视觉识别也未读到画面文字, 已保留原视频但不生成笔记、不入知识库"
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         # 截图
         # 截图: 间隔按时长自适应, 长视频自动拉疏(否则帧数爆表导致笔记过大)
         shot_iv = shot_interval_for(args.shots, meta.get("duration_sec") or 0, args.max_shots)
-        if args.shots != "off":
+        if args.shots != "off" and not shots:  # 视觉分支已抽过帧则不重复
             log(f"采样关键帧 ({args.shots} 模式, 约 {shot_iv:.1f}s 一帧)...")
             try:
                 shots = extract_keyframes(mp4, work / "截图", mode=args.shots,
