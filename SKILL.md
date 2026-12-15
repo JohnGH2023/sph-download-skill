@@ -80,7 +80,8 @@ python3 scripts/sph_download.py "SHARE_URL" --ima-kb-id "ima_kb_xxxx"
 | `--no-sync` | 不同步 IMA |
 | `--no-embed-images` | 笔记图片用相对路径引用（默认 base64 内嵌，笔记自带图片、删截图目录也不失效） |
 | `--max-shots` | 截图总帧数上限，默认 `40`；长视频按 `时长/上限` 自动拉大间隔 |
-| `--min-duration` | 时长低于该秒数只下载，不做笔记不入库，默认 `20`（`0` = 不限制） |
+| `--min-duration` | 有语音且时长低于该秒数只下载，默认 `20`（`0` = 不限制；无口播视频不受限） |
+| `--fast-asr` | 快速转写（SenseVoiceSmall，~6s），时间戳按比例估算；默认精确时间戳 |
 | `--force-note` | 即使视频过短或无语音，也照常生成笔记并入库 |
 | `--img-max-edge` | 内嵌图片长边像素上限，默认 `1000`（0 = 不缩放用原图） |
 | `--ima-kb-id` | IMA 知识库 ID，默认 `ima_kb_OPRExUJV`（视频号收藏） |

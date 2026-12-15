@@ -475,6 +475,25 @@ def _shrink_image(raw: bytes, max_edge: int) -> bytes:
         return raw
 
 
+def _scene_hashes(shots: List[Path]) -> List[str]:
+    """预计算感知哈希, 用于场景去重(相邻画面几乎一样就跳过)."""
+    from PIL import Image
+    hashes = []
+    for sp in shots:
+        try:
+            im = Image.open(sp).convert("L").resize((16, 16))
+            px = list(im.getdata())
+            avg = sum(px) / len(px)
+            hashes.append("".join("1" if p > avg else "0" for p in px))
+        except Exception:
+            hashes.append("")
+    return hashes
+
+
+def _hash_dist(a: str, b: str) -> int:
+    return sum(x != y for x, y in zip(a, b)) if a and b else 999
+
+
 def _img_ref(sp: Path, shots_dir_name: str, embed: bool, max_edge: int = 1000) -> str:
     """生成 markdown 图片引用.
 
@@ -505,6 +524,28 @@ VISUAL_MODEL = "Qwen/Qwen3-VL-8B-Instruct"
 VISUAL_PROMPT = ("你是一个视频内容分析助手。看这张视频截图, 输出:\n"
                  "1) 画面中所有可见文字(逐字抄录, 保持原有分行; 没有文字就写「无文字」);\n"
                  "2) 一句话场景描述。\n只输出这两部分, 不要其他内容。")
+
+
+FAST_ASR_MODEL = "FunAudioLLM/SenseVoiceSmall"
+
+
+def estimate_segments(text: str, duration_sec: float) -> List[dict]:
+    """无时间戳的转写结果按字数比例估算分段时间轴.
+
+    口播视频语速较均匀, 按字符数比例分配时间, 图文对齐误差通常在几秒内.
+    """
+    import re as _re
+    sents = [s.strip() for s in _re.split(r"(?<=[。！？；!?;])", text or "") if s.strip()]
+    if not sents or duration_sec <= 0:
+        return []
+    weights = [max(len(s), 1) for s in sents]
+    total = sum(weights)
+    segs, t = [], 0.0
+    for s, w in zip(sents, weights):
+        span = duration_sec * w / total
+        segs.append({"start": round(t, 2), "end": round(t + span, 2), "text": s})
+        t += span
+    return segs
 
 
 def visual_transcript(frames: List[Path], client, duration_sec: float) -> tuple[str, List[dict]]:
@@ -600,25 +641,79 @@ def build_note(meta: dict, transcript: str, summary: Optional[dict], shots: List
         add()
     seg_shots = group_shots_by_segment(segments or [], shots, shot_interval) if segments else {}
     if segments:
-        # 图文对照: 每段语音原文 + 该时段的关键帧, 图片紧跟它所对应的内容
+        # 图文对照: 逐句对齐 + 场景聚类取首末帧
+        # 先把帧按场景聚类(感知哈希距离 < 阈值 = 同一场景),
+        # 每个场景取首帧(场景开始) + 末帧(切换前信息最全), 单帧场景只取一张
         add("---")
         add()
         src = "画面识别内容" if meta.get("transcript_source") == "visual" else "逐字稿"
         add(sec(f"{src}与关键帧（图文对照）"))
         add()
-        for i, seg in enumerate(segments):
-            # 正文直接写原话(不用引用块): blockquote 会渲染成灰色小字, 不显眼.
-            # 段落时间轴仍保存在「元数据.json」的 segments 字段里, 需要时可再生成.
-            add(seg["text"])
+        SCENE_THRESH = 24
+        shot_hashes = _scene_hashes(shots) if shots else []
+        # 按场景聚类: 相邻帧哈希距离 >= 阈值视为新场景
+        # 阈值自适应: 口播视频人物微动就导致相邻帧哈希距离偏大,
+        # 用相邻帧距离的中位数 x1.5 (下限 24), 避免"每帧一个新场景"使去重失效
+        scene_groups: List[List[int]] = []  # 每组是帧索引列表
+        if shot_hashes:
+            dists = sorted(_hash_dist(shot_hashes[k], shot_hashes[k - 1])
+                           for k in range(1, len(shots)))
+            med = dists[len(dists) // 2] if dists else 0.0
+            SCENE_THRESH = max(SCENE_THRESH, med * 1.5)
+            cur_group = [0]
+            for k in range(1, len(shots)):
+                if _hash_dist(shot_hashes[k], shot_hashes[k - 1]) >= SCENE_THRESH:
+                    scene_groups.append(cur_group)
+                    cur_group = [k]
+                else:
+                    cur_group.append(k)
+            if cur_group:
+                scene_groups.append(cur_group)
+        # 每个场景取首帧(场景开始) + 末帧(切换前信息最全), 单帧场景只取一张
+        scene_key_frames: Dict[int, List[Path]] = {}  # 场景序号 -> [首帧, 末帧]
+        scene_times: List[tuple] = []  # 场景序号 -> (起始时间, 结束时间)
+        for gi, grp in enumerate(scene_groups):
+            first, last = grp[0], grp[-1]
+            scene_key_frames[gi] = [shots[first]] if first == last else [shots[first], shots[last]]
+            scene_times.append((first * shot_interval, (last + 1) * shot_interval)
+                               if shot_interval > 0 else (0.0, 0.0))
+        # 句子时间轴: 先按标点切句并累计全局时间
+        sentences: List[tuple] = []  # (句子, 起始时间, 结束时间)
+        for seg in segments:
+            sents = [s.strip() for s in re.split(r"(?<=[。！？；!?;])", seg["text"]) if s.strip()]
+            if not sents:
+                sents = [seg["text"]]
+            dur = seg["end"] - seg["start"]
+            weights = [max(len(s), 1) for s in sents]
+            total_w = sum(weights) or 1
+            t = seg["start"]
+            for sent, w in zip(sents, weights):
+                span = dur * w / total_w
+                sentences.append((sent, t, t + span))
+                t += span
+        # 图片按场景时间轴发射: 场景起始时间落在哪句的时间区间内,
+        # 就在该句之后插图 —— 不依赖句子边界, 超长句(无标点一逗到底)
+        # 内部发生画面切换时关键帧也不会被吞掉
+        emitted: set = set()
+        for text, ts, te in sentences:
+            add(text)
             add()
-            for sp in seg_shots.get(i, []):
-                # 图片必须独立成段: IMA 的 Markdown 解析不支持行内 ![](), 会被静默丢弃
-                add(_img_ref(sp, shots_dir_name, embed_images, img_max_edge))
-                add()
+            for gi, (t0, _t1) in enumerate(scene_times):
+                if gi not in emitted and ts <= t0 < te:
+                    for sp in scene_key_frames[gi]:
+                        add(_img_ref(sp, shots_dir_name, embed_images, img_max_edge))
+                        add()
+                    emitted.add(gi)
+        # 兜底: 落在最后一句之后的场景(如片尾画面)也输出
+        for gi, (_t0, _t1) in enumerate(scene_times):
+            if gi not in emitted:
+                for sp in scene_key_frames[gi]:
+                    add(_img_ref(sp, shots_dir_name, embed_images, img_max_edge))
+                    add()
         if meta.get("transcript_source") == "visual":
             add("> 注：内容来自视觉模型逐帧识别的画面文字与场景（非语音转写），图片与该段文字一一对应。")
         else:
-            add("> 注：图片按语音时间轴对齐到对应段落；ASR 对专名/口语可能有识别误差，可忽略。")
+            add("> 注：图片按场景时间轴对齐：每个场景取首帧（画面切入）与末帧（切换前信息最全），落在哪句的时间区间内就配在哪句之后。ASR 对专名/口语可能有识别误差，可忽略。")
         add()
     else:
         # 降级(无逐句时间戳): 关键帧单列 + 逐字稿
@@ -777,7 +872,7 @@ def sync_to_ima(note_md: str, title: str, kb_id: str, shots: List[Path]) -> dict
         else:
             failed += 1
         images_ok += got
-        time.sleep(0.5)
+        time.sleep(0.2)  # 批间限速, IMA 限流靠 push 内退避重试兜底
     log(f"正文写入完成: {len(batches)} 批, 内联图片 {images_ok}/{n_img}"
         + (f", 失败 {failed} 批" if failed else ""))
 
@@ -811,8 +906,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--no-sync", action="store_true", help="不同步到 IMA")
     parser.add_argument("--min-duration", type=int,
                         default=int(os.environ.get("SPH_MIN_DURATION", "20")),
-                        help="时长低于该秒数只下载原视频, 不转写/不截图/不生成笔记/不入库 "
-                             "(默认 20, 0=不限制)")
+                        help="有语音且时长低于该秒数时只下载原视频, 不生成笔记/不入库 "
+                             "(默认 20, 0=不限制; 无口播的视频不受此限, 走视觉识别)")
+    parser.add_argument("--fast-asr", action="store_true",
+                        help="快速转写: SenseVoiceSmall (~6s vs ~38s), 时间戳按字数比例估算, "
+                             "图文对齐精度略降; 默认用 XingChenASR-V3.2 拿精确时间戳")
     parser.add_argument("--force-note", action="store_true",
                         help="即使视频过短或无语音, 也照常生成笔记并入库")
     parser.add_argument("--shots", choices=["cards", "talk", "off"], default="cards",
@@ -922,24 +1020,34 @@ def main(argv: Optional[List[str]] = None) -> int:
                 subprocess.run([ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-i", str(mp4),
                                 "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav), "-y"], check=True)
                 # ASR: verbose_json 拿逐句时间戳, 用于把截图对齐到对应内容
-                log("转写中 (XingChenASR-V3.2, 含时间戳)...")
                 import_openai = __import__("openai").OpenAI
                 base = os.environ.get("SILICONFLOW_BASE_URL", SF_BASE_URL)
                 client = import_openai(api_key=key, base_url=base)
-                with open(wav, "rb") as f:
-                    resp = client.audio.transcriptions.create(
-                        model=os.environ.get("ASR_MODEL", ASR_MODEL), file=f,
-                        response_format="verbose_json")
-                transcript = (getattr(resp, "text", "") or "").strip()
-                for sg in (getattr(resp, "segments", None) or []):
-                    if isinstance(sg, dict):
-                        st, en, tx = sg.get("start"), sg.get("end"), sg.get("text")
-                    else:
-                        st, en, tx = getattr(sg, "start", None), getattr(sg, "end", None), getattr(sg, "text", "")
-                    tx = (tx or "").strip()
-                    if tx and st is not None and en is not None:
-                        segments.append({"start": float(st), "end": float(en), "text": tx})
-                log(f"转写完成: {len(transcript)} 字, {len(segments)} 段带时间戳")
+                if args.fast_asr:
+                    # 快速模式: SenseVoiceSmall (~6s vs 38s), 无时间戳按字数比例估算
+                    log("转写中 (SenseVoiceSmall 快速模式, 时间戳按比例估算)...")
+                    with open(wav, "rb") as f:
+                        resp = client.audio.transcriptions.create(
+                            model=FAST_ASR_MODEL, file=f, response_format="verbose_json")
+                    transcript = (getattr(resp, "text", "") or "").strip()
+                    segments = estimate_segments(transcript, probe["duration_sec"] or 0)
+                    log(f"转写完成(快速): {len(transcript)} 字, {len(segments)} 段(比例估算)")
+                else:
+                    log("转写中 (XingChenASR-V3.2, 含时间戳)...")
+                    with open(wav, "rb") as f:
+                        resp = client.audio.transcriptions.create(
+                            model=os.environ.get("ASR_MODEL", ASR_MODEL), file=f,
+                            response_format="verbose_json")
+                    transcript = (getattr(resp, "text", "") or "").strip()
+                    for sg in (getattr(resp, "segments", None) or []):
+                        if isinstance(sg, dict):
+                            st, en, tx = sg.get("start"), sg.get("end"), sg.get("text")
+                        else:
+                            st, en, tx = getattr(sg, "start", None), getattr(sg, "end", None), getattr(sg, "text", "")
+                        tx = (tx or "").strip()
+                        if tx and st is not None and en is not None:
+                            segments.append({"start": float(st), "end": float(en), "text": tx})
+                    log(f"转写完成: {len(transcript)} 字, {len(segments)} 段带时间戳")
                 if not transcript and not args.force_note:
                     # 无口播视频(纯图文卡片/演示/卡点): 用视觉模型逐帧读取画面文字与场景,
                     # 把识别结果当伪转写, 仍走总结流程; 识别不出内容才按无语音跳过
@@ -973,11 +1081,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                                                  f"已保留原视频但不生成笔记、不入知识库")
                         print(json.dumps(result, ensure_ascii=False, indent=2))
                         return 0
-                    log("AI 总结中 (GLM-4-9B)...")
+                    log("AI 总结中 (GLM-4-9B, 3 路并行)...")
                     summary = {}
                     prompts = [("summary", PROMPT_SUMMARY, 600), ("prep", PROMPT_PREP, 1200),
                                ("segmented", PROMPT_SEGMENT, 2000)]
-                    for field, prompt, max_tok in prompts:
+
+                    def _gen(field, prompt, max_tok):
                         r = client.chat.completions.create(
                             model=os.environ.get("LLM_MODEL", LLM_MODEL),
                             messages=[{"role": "system", "content": prompt},
@@ -985,7 +1094,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                             max_tokens=max_tok, temperature=0.3)
                         val = (r.choices[0].message.content or "").strip()
                         # 模型偶尔不按要求输出, 而是回「请提供文本」这类对话式答复; 视为无效
-                        summary[field] = "" if _looks_like_refusal(val) else val
+                        return field, ("" if _looks_like_refusal(val) else val)
+
+                    # 三次调用互不依赖 -> 并发发起, 省掉两次串行往返 (~13s)
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(max_workers=3) as ex:
+                        for field, val in ex.map(_gen, [p[0] for p in prompts],
+                                                [p[1] for p in prompts],
+                                                [p[2] for p in prompts]):
+                            summary[field] = val
                     if not any(summary.values()):
                         log("LLM 未产出有效摘要, 按无摘要处理")
                         summary = None
